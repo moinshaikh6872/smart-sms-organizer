@@ -1,6 +1,9 @@
 package com.personal.smsorganizer
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.app.role.RoleManager
 import android.content.*
 import android.content.pm.PackageManager
@@ -8,8 +11,12 @@ import android.graphics.*
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.provider.Telephony
 import android.telephony.SmsManager
+import android.telephony.SubscriptionInfo
+import android.telephony.SubscriptionManager
 import android.text.Editable
 import android.text.InputType
 import android.text.TextUtils
@@ -40,18 +47,23 @@ class MainActivity : AppCompatActivity() {
     private lateinit var listScroll: ScrollView
     private lateinit var listContainer: LinearLayout
     private lateinit var chatReplyBar: LinearLayout
+    private lateinit var simSwitchBtn: TextView
     private lateinit var chatReplyInput: EditText
     private lateinit var bottomBar: LinearLayout
     private lateinit var fabButton: View
     private lateinit var bottomNavViews: List<Triple<LinearLayout, TextView, View>>
 
     private val bgExecutor = Executors.newSingleThreadExecutor()
+    private val scheduleHandler = Handler(Looper.getMainLooper())
     private var cachedContacts: List<ContactEntry> = emptyList()
+    private var activeSims: List<SubscriptionInfo> = emptyList()
+    private var selectedSimIndex = 0
 
     private var mainSection = 0
     private var msgPillIndex = 0
     private var remPillIndex = 0
     private var finPillIndex = 0
+    private var viewingArchived = false
     private var activeThreadSender: String? = null
     private var activeThreadName: String? = null
     private var bannerDismissed = false
@@ -70,9 +82,19 @@ class MainActivity : AppCompatActivity() {
     private val colorUnreadDot = Color.parseColor("#E57373")
     private val colorCreamBanner = Color.parseColor("#F3E5C8")
 
+    private val scheduleTicker = object : Runnable {
+        override fun run() {
+            dispatchDueScheduledMessages()
+            scheduleHandler.postDelayed(this, 15_000L)
+        }
+    }
+
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { syncAndRefresh(showToast = true) }
+    ) {
+        loadSimCards()
+        syncAndRefresh(showToast = true)
+    }
 
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -135,8 +157,12 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 4, 28, 4)
             visibility = View.GONE
             setOnClickListener {
-                activeThreadSender = null
-                activeThreadName = null
+                if (activeThreadSender != null) {
+                    activeThreadSender = null
+                    activeThreadName = null
+                } else if (viewingArchived) {
+                    viewingArchived = false
+                }
                 refreshScreen()
             }
         }
@@ -249,8 +275,28 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(colorSurface)
-            setPadding(28, 16, 28, 20)
+            setPadding(24, 16, 24, 20)
             visibility = View.GONE
+        }
+        simSwitchBtn = TextView(this).apply {
+            text = "SIM 1"
+            textSize = 12f
+            setTextColor(colorAccent)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(20, 14, 20, 14)
+            background = GradientDrawable().apply {
+                cornerRadius = 999f
+                setStroke(2, colorBorder)
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, 0, 16, 0)
+            }
+            setOnClickListener {
+                if (activeSims.size > 1) {
+                    selectedSimIndex = (selectedSimIndex + 1) % activeSims.size
+                    updateSimButtonLabel()
+                }
+            }
         }
         chatReplyInput = EditText(this).apply {
             hint = "Text message"
@@ -258,12 +304,28 @@ class MainActivity : AppCompatActivity() {
             setTextColor(colorTextPrimary)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val scheduleReplyBtn = TextView(this).apply {
+            text = "🕒"
+            textSize = 18f
+            setPadding(18, 12, 18, 12)
+            setOnClickListener {
+                val dest = activeThreadSender ?: return@setOnClickListener
+                val msg = chatReplyInput.text.toString().trim()
+                if (msg.isNotEmpty()) {
+                    openSchedulePicker(dest, activeThreadName ?: dest, msg) {
+                        chatReplyInput.setText("")
+                    }
+                } else {
+                    Toast.makeText(this@MainActivity, "Type a message first to schedule it", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
         val sendReplyBtn = TextView(this).apply {
             text = "Send"
             textSize = 14f
             setTextColor(Color.parseColor("#0D101B"))
             setTypeface(null, Typeface.BOLD)
-            setPadding(32, 18, 32, 18)
+            setPadding(30, 18, 30, 18)
             background = GradientDrawable().apply {
                 cornerRadius = 999f
                 setColor(colorAccent)
@@ -272,13 +334,15 @@ class MainActivity : AppCompatActivity() {
                 val dest = activeThreadSender ?: return@setOnClickListener
                 val msg = chatReplyInput.text.toString().trim()
                 if (msg.isNotEmpty()) {
-                    sendSms(dest, msg)
+                    sendSms(dest, msg, getSelectedSubId())
                     chatReplyInput.setText("")
                     renderBodyOnly()
                 }
             }
         }
+        chatReplyBar.addView(simSwitchBtn)
         chatReplyBar.addView(chatReplyInput)
+        chatReplyBar.addView(scheduleReplyBtn)
         chatReplyBar.addView(sendReplyBtn)
         mainCol.addView(chatReplyBar)
 
@@ -296,6 +360,7 @@ class MainActivity : AppCompatActivity() {
                 setOnClickListener {
                     mainSection = idx
                     activeThreadSender = null
+                    viewingArchived = false
                     refreshScreen()
                 }
             }
@@ -346,30 +411,64 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
         requestAppPermissions()
+        scheduleHandler.post(scheduleTicker)
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scheduleHandler.removeCallbacks(scheduleTicker)
     }
 
     override fun onResume() {
         super.onResume()
+        loadSimCards()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
             syncAndRefresh(showToast = false)
         }
     }
 
+    @SuppressLint("MissingPermission")
+    private fun loadSimCards() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+            val subMgr = getSystemService(SubscriptionManager::class.java)
+            activeSims = subMgr?.activeSubscriptionInfoList.orEmpty()
+        }
+        updateSimButtonLabel()
+    }
+
+    private fun updateSimButtonLabel() {
+        if (activeSims.size <= 1) {
+            simSwitchBtn.visibility = View.GONE
+        } else {
+            simSwitchBtn.visibility = View.VISIBLE
+            val info = activeSims[selectedSimIndex % activeSims.size]
+            val carrier = info.carrierName?.toString()?.take(8) ?: "SIM ${info.simSlotIndex + 1}"
+            simSwitchBtn.text = "SIM ${info.simSlotIndex + 1} • $carrier"
+        }
+    }
+
+    private fun getSelectedSubId(): Int {
+        return if (activeSims.isNotEmpty()) activeSims[selectedSimIndex % activeSims.size].subscriptionId else -1
+    }
+
     private fun refreshScreen() {
         val inThread = (mainSection == 0 && activeThreadSender != null)
-        backArrowBtn.visibility = if (inThread) View.VISIBLE else View.GONE
-        pillScroll.visibility = if (inThread) View.GONE else View.VISIBLE
+        backArrowBtn.visibility = if (inThread || viewingArchived) View.VISIBLE else View.GONE
+        pillScroll.visibility = if (inThread || viewingArchived) View.GONE else View.VISIBLE
         searchIconBtn.visibility = if (mainSection == 0 && !inThread) View.VISIBLE else View.GONE
         bottomBar.visibility = if (inThread) View.GONE else View.VISIBLE
         chatReplyBar.visibility = if (inThread) View.VISIBLE else View.GONE
-        fabButton.visibility = if (inThread || mainSection == 2) View.GONE else View.VISIBLE
+        fabButton.visibility = if (inThread || viewingArchived || mainSection == 2) View.GONE else View.VISIBLE
         (fabButton as TextView).text = if (mainSection == 1) "+" else "✎"
 
-        headerTitle.text = if (inThread) (activeThreadName ?: activeThreadSender)
-        else listOf("Messages", "Reminders", "Finance")[mainSection]
+        headerTitle.text = when {
+            inThread -> (activeThreadName ?: activeThreadSender)
+            viewingArchived -> "Archived"
+            else -> listOf("Messages", "Reminders", "Finance")[mainSection]
+        }
 
         val hasCloud = CloudBackupManager.getSavedCloudUri(this) != null
-        creamBanner.visibility = if (!inThread && mainSection == 0 && !bannerDismissed && !hasCloud) View.VISIBLE else View.GONE
+        creamBanner.visibility = if (!inThread && !viewingArchived && mainSection == 0 && !bannerDismissed && !hasCloud) View.VISIBLE else View.GONE
 
         bottomNavViews.forEachIndexed { idx, (col, labelView, indicator) ->
             val active = idx == mainSection
@@ -380,7 +479,7 @@ class MainActivity : AppCompatActivity() {
             indicator.visibility = if (active) View.VISIBLE else View.INVISIBLE
         }
 
-        if (!inThread) renderPills()
+        if (!inThread && !viewingArchived) renderPills()
         renderBodyOnly()
     }
 
@@ -468,16 +567,20 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderGroupedThreads() {
-        val rows = when (msgPillIndex) {
-            0 -> db.getGroupedThreads(SmsCategory.PERSONAL, false, searchQuery)
-            1 -> db.getGroupedThreads(SmsCategory.TRANSACTIONS, false, searchQuery)
-            2 -> db.getGroupedThreads(SmsCategory.PROMOTIONS, false, searchQuery)
-            3 -> db.getGroupedThreads(null, true, searchQuery)
-            else -> db.getGroupedThreads(SmsCategory.SPAM, false, searchQuery)
+        val rows = if (viewingArchived) {
+            db.getGroupedThreads(null, false, searchQuery, archivedOnly = true)
+        } else {
+            when (msgPillIndex) {
+                0 -> db.getGroupedThreads(SmsCategory.PERSONAL, false, searchQuery)
+                1 -> db.getGroupedThreads(SmsCategory.TRANSACTIONS, false, searchQuery)
+                2 -> db.getGroupedThreads(SmsCategory.PROMOTIONS, false, searchQuery)
+                3 -> db.getGroupedThreads(null, true, searchQuery)
+                else -> db.getGroupedThreads(SmsCategory.SPAM, false, searchQuery)
+            }
         }
 
         if (rows.isEmpty()) {
-            listContainer.addView(makeCactusEmptyState("No messages here yet"))
+            listContainer.addView(makeCactusEmptyState(if (viewingArchived) "No archived chats" else "No messages here yet"))
             return
         }
 
@@ -490,13 +593,13 @@ class MainActivity : AppCompatActivity() {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, 26, 0, 26)
                 setOnClickListener {
-                    db.markThreadRead(thread.sender)
+                    db.markThreadRead(thread.sender, true)
                     activeThreadSender = thread.sender
                     activeThreadName = thread.displayName
                     refreshScreen()
                 }
                 setOnLongClickListener {
-                    openMoveSenderDialog(thread.sender, thread.displayName)
+                    openThreadActionsDialog(thread)
                     true
                 }
             }
@@ -524,8 +627,9 @@ class MainActivity : AppCompatActivity() {
             }
             val topLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
             topLine.addView(TextView(this).apply {
+                val pinPrefix = if (thread.isPinned) "📌 " else ""
                 val star = if (thread.hasStarred) "★ " else ""
-                text = "$star${thread.displayName}"
+                text = "$pinPrefix$star${thread.displayName}"
                 textSize = 16f
                 setTextColor(colorTextPrimary)
                 setTypeface(null, if (thread.unreadCount > 0) Typeface.BOLD else Typeface.NORMAL)
@@ -536,18 +640,41 @@ class MainActivity : AppCompatActivity() {
             topLine.addView(TextView(this).apply {
                 text = fmt.format(Date(thread.lastTimestamp))
                 textSize = 12f
-                setTextColor(colorTextSecondary)
+                setTextColor(if (thread.unreadCount > 0) colorAccent else colorTextSecondary)
             })
             textCol.addView(topLine)
 
-            textCol.addView(TextView(this).apply {
+            val previewLine = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 6, 0, 0)
+            }
+            previewLine.addView(TextView(this).apply {
                 text = thread.lastBody.replace("\n", " ")
                 textSize = 14f
                 setTextColor(if (thread.unreadCount > 0) colorTextPrimary else colorTextSecondary)
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
-                setPadding(0, 6, 0, 0)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             })
+            if (thread.unreadCount > 0) {
+                previewLine.addView(TextView(this).apply {
+                    text = "${thread.unreadCount}"
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#0D101B"))
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    setPadding(16, 4, 16, 4)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 999f
+                        setColor(colorAccent)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(14, 0, 0, 0)
+                    }
+                })
+            }
+            textCol.addView(previewLine)
 
             if (thread.otp != null) {
                 textCol.addView(TextView(this).apply {
@@ -600,9 +727,21 @@ class MainActivity : AppCompatActivity() {
                     setColor(if (sms.isOutgoing) Color.parseColor("#253052") else colorSurface)
                 }
                 setOnLongClickListener {
-                    db.toggleStar(sms.id, !sms.isStarred)
-                    renderBodyOnly()
-                    Toast.makeText(this@MainActivity, if (!sms.isStarred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show()
+                    val opts = arrayOf(
+                        if (sms.isStarred) "Unstar Message" else "Star Message",
+                        "Copy Text"
+                    )
+                    AlertDialog.Builder(this@MainActivity)
+                        .setItems(opts) { _, which ->
+                            if (which == 0) {
+                                db.toggleStar(sms.id, !sms.isStarred)
+                                renderBodyOnly()
+                            } else {
+                                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                cb.setPrimaryClip(ClipData.newPlainText("SMS", sms.body))
+                                Toast.makeText(this@MainActivity, "Copied message", Toast.LENGTH_SHORT).show()
+                            }
+                        }.show()
                     true
                 }
             }
@@ -818,7 +957,13 @@ class MainActivity : AppCompatActivity() {
     private fun showOverflowMenu() {
         val prefs = getSharedPreferences("app_settings", Context.MODE_PRIVATE)
         val otpAutoDelete = prefs.getBoolean("auto_delete_otp_24h", true)
+        val scheduledCount = db.getScheduledSmsList().size
+
         val options = arrayOf(
+            "Mark All Read in Current Tab",
+            "Scheduled Messages ($scheduledCount)",
+            "Archived Chats",
+            "Blocked Senders",
             "Cloud Backup & Restore (Google Drive)",
             "Set as Default SMS App",
             "Sync All Old SMS & Contacts Now",
@@ -828,10 +973,29 @@ class MainActivity : AppCompatActivity() {
             .setTitle("SMS Organizer")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> openCloudBackupDialog()
-                    1 -> promptDefaultSmsApp()
-                    2 -> syncAndRefresh(showToast = true)
-                    3 -> {
+                    0 -> {
+                        val cat = when (msgPillIndex) {
+                            1 -> SmsCategory.TRANSACTIONS
+                            2 -> SmsCategory.PROMOTIONS
+                            4 -> SmsCategory.SPAM
+                            else -> SmsCategory.PERSONAL
+                        }
+                        db.markAllReadInCategory(cat)
+                        refreshScreen()
+                        Toast.makeText(this, "Marked all as read", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> openScheduledSmsDialog()
+                    2 -> {
+                        mainSection = 0
+                        activeThreadSender = null
+                        viewingArchived = true
+                        refreshScreen()
+                    }
+                    3 -> openBlockedSendersDialog()
+                    4 -> openCloudBackupDialog()
+                    5 -> promptDefaultSmsApp()
+                    6 -> syncAndRefresh(showToast = true)
+                    7 -> {
                         val next = !otpAutoDelete
                         prefs.edit().putBoolean("auto_delete_otp_24h", next).apply()
                         if (next) db.purgeExpiredOtps(24L)
@@ -840,6 +1004,124 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
             }.show()
+    }
+
+    private fun openThreadActionsDialog(thread: ThreadSummary) {
+        val actions = arrayOf(
+            if (thread.isPinned) "Unpin Conversation" else "Pin to Top",
+            if (viewingArchived) "Unarchive Conversation" else "Archive Conversation",
+            if (thread.unreadCount > 0) "Mark as Read" else "Mark as Unread",
+            "Move to Personal / Transactions / Promotions / Spam",
+            "Block Sender",
+            "Delete Conversation"
+        )
+        AlertDialog.Builder(this)
+            .setTitle(thread.displayName)
+            .setItems(actions) { _, which ->
+                when (which) {
+                    0 -> {
+                        db.togglePinThread(thread.sender)
+                        refreshScreen()
+                    }
+                    1 -> {
+                        db.setThreadArchived(thread.sender, !viewingArchived)
+                        refreshScreen()
+                        Toast.makeText(this, if (viewingArchived) "Unarchived" else "Archived", Toast.LENGTH_SHORT).show()
+                    }
+                    2 -> {
+                        db.markThreadRead(thread.sender, thread.unreadCount > 0)
+                        refreshScreen()
+                    }
+                    3 -> openMoveSenderDialog(thread.sender, thread.displayName)
+                    4 -> {
+                        db.setBlocked(thread.sender, true)
+                        refreshScreen()
+                        Toast.makeText(this, "Blocked ${thread.displayName}", Toast.LENGTH_SHORT).show()
+                    }
+                    5 -> {
+                        AlertDialog.Builder(this)
+                            .setTitle("Delete Conversation?")
+                            .setMessage("Delete all messages from ${thread.displayName} in SMS Organizer?")
+                            .setPositiveButton("Delete") { _, _ ->
+                                db.deleteThread(thread.sender)
+                                refreshScreen()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                }
+            }.show()
+    }
+
+    private fun openBlockedSendersDialog() {
+        val blocked = db.getBlockedSenders()
+        if (blocked.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Blocked Senders")
+                .setMessage("No blocked senders yet. Long-press any chat thread and select 'Block Sender' to block unwanted numbers.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Blocked Senders (Tap to Unblock)")
+            .setItems(blocked.toTypedArray()) { _, which ->
+                val target = blocked[which]
+                db.setBlocked(target, false)
+                refreshScreen()
+                Toast.makeText(this, "Unblocked $target", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun openScheduledSmsDialog() {
+        val list = db.getScheduledSmsList()
+        if (list.isEmpty()) {
+            AlertDialog.Builder(this)
+                .setTitle("Scheduled Messages")
+                .setMessage("No scheduled messages queued. Tap the clock icon (🕒) when composing or replying to schedule an SMS.")
+                .setPositiveButton("OK", null)
+                .show()
+            return
+        }
+        val fmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+        val labels = list.map { "${it.displayName} • ${fmt.format(Date(it.scheduledTime))}\n\"${it.body}\"" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Scheduled Messages (Tap to Cancel)")
+            .setItems(labels) { _, which ->
+                db.deleteScheduledSms(list[which].id)
+                Toast.makeText(this, "Scheduled message cancelled", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun openSchedulePicker(recipient: String, displayName: String, body: String, onScheduled: () -> Unit) {
+        val cal = Calendar.getInstance()
+        DatePickerDialog(this, { _, year, month, day ->
+            TimePickerDialog(this, { _, hour, minute ->
+                cal.set(year, month, day, hour, minute, 0)
+                if (cal.timeInMillis <= System.currentTimeMillis()) {
+                    Toast.makeText(this, "Choose a future time", Toast.LENGTH_SHORT).show()
+                } else {
+                    db.addScheduledSms(recipient, displayName, body, cal.timeInMillis, getSelectedSubId())
+                    val fmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+                    Toast.makeText(this, "Scheduled for ${fmt.format(cal.time)}", Toast.LENGTH_LONG).show()
+                    onScheduled()
+                }
+            }, cal.get(Calendar.HOUR_OF_DAY), cal.get(Calendar.MINUTE), false).show()
+        }, cal.get(Calendar.YEAR), cal.get(Calendar.MONTH), cal.get(Calendar.DAY_OF_MONTH)).show()
+    }
+
+    private fun dispatchDueScheduledMessages() {
+        val now = System.currentTimeMillis()
+        val due = db.getScheduledSmsList().filter { it.scheduledTime <= now }
+        for (item in due) {
+            sendSms(item.recipient, item.body, item.subscriptionId)
+            db.deleteScheduledSms(item.id)
+        }
+        if (due.isNotEmpty()) refreshScreen()
     }
 
     private fun openCloudBackupDialog() {
@@ -920,7 +1202,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val contactScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 460)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 420)
         }
         val contactListLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1006,14 +1288,21 @@ class MainActivity : AppCompatActivity() {
         AlertDialog.Builder(this)
             .setTitle("New Message")
             .setView(rootBox)
-            .setPositiveButton("Send") { _, _ ->
+            .setPositiveButton("Send Now") { _, _ ->
                 val rawTo = if (selectedNumber.isNotEmpty()) selectedNumber else toInput.text.toString().trim()
                 val body = msgInput.text.toString().trim()
                 if (rawTo.isNotEmpty() && body.isNotEmpty()) {
-                    sendSms(rawTo, body)
+                    sendSms(rawTo, body, getSelectedSubId())
                     activeThreadSender = db.normalizeAddress(rawTo)
                     activeThreadName = db.resolveContactName(rawTo)
                     refreshScreen()
+                }
+            }
+            .setNeutralButton("Schedule") { _, _ ->
+                val rawTo = if (selectedNumber.isNotEmpty()) selectedNumber else toInput.text.toString().trim()
+                val body = msgInput.text.toString().trim()
+                if (rawTo.isNotEmpty() && body.isNotEmpty()) {
+                    openSchedulePicker(rawTo, db.resolveContactName(rawTo), body) {}
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -1056,11 +1345,24 @@ class MainActivity : AppCompatActivity() {
             }.show()
     }
 
-    private fun sendSms(destination: String, message: String) {
+    private fun sendSms(destination: String, message: String, subId: Int = -1) {
         try {
-            val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) getSystemService(SmsManager::class.java)
-            else @Suppress("DEPRECATION") SmsManager.getDefault()
-            mgr.sendTextMessage(destination, null, message, null, null)
+            val mgr = if (subId != -1 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(SmsManager::class.java).createForSubscriptionId(subId)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(SmsManager::class.java)
+            } else if (subId != -1) {
+                @Suppress("DEPRECATION") SmsManager.getSmsManagerForSubscriptionId(subId)
+            } else {
+                @Suppress("DEPRECATION") SmsManager.getDefault()
+            }
+
+            val parts = mgr.divideMessage(message)
+            if (parts.size > 1) {
+                mgr.sendMultipartTextMessage(destination, null, parts, null, null)
+            } else {
+                mgr.sendTextMessage(destination, null, message, null, null)
+            }
 
             val now = System.currentTimeMillis()
             db.ingestSms(destination, message, now, isRead = true, isOutgoing = true)
@@ -1076,11 +1378,17 @@ class MainActivity : AppCompatActivity() {
             Manifest.permission.READ_SMS,
             Manifest.permission.RECEIVE_SMS,
             Manifest.permission.SEND_SMS,
-            Manifest.permission.READ_CONTACTS
+            Manifest.permission.READ_CONTACTS,
+            Manifest.permission.READ_PHONE_STATE
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) syncAndRefresh(showToast = false) else permissionLauncher.launch(missing.toTypedArray())
+        if (missing.isEmpty()) {
+            loadSimCards()
+            syncAndRefresh(showToast = false)
+        } else {
+            permissionLauncher.launch(missing.toTypedArray())
+        }
     }
 
     private fun syncAndRefresh(showToast: Boolean) {
