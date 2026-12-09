@@ -10,10 +10,6 @@ import android.provider.ContactsContract
 import android.provider.Telephony
 import androidx.core.content.ContextCompat
 
-enum class SmsCategory {
-    PERSONAL, TRANSACTIONS, PROMOTIONS, SPAM
-}
-
 data class ThreadSummary(
     val sender: String,
     val displayName: String,
@@ -33,6 +29,11 @@ data class SmsMessageItem(
     val isRead: Boolean,
     val isOutgoing: Boolean,
     val isStarred: Boolean
+)
+
+data class IngestedSmsResult(
+    val category: SmsCategory,
+    val otp: String?
 )
 
 data class ReminderItem(
@@ -75,7 +76,7 @@ data class ScheduledSmsItem(
 )
 
 class LocalSmsDb(private val context: Context) :
-    SQLiteOpenHelper(context, "smart_sms_organizer.db", null, 3) {
+    SQLiteOpenHelper(context, "smart_sms_organizer.db", null, 4) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -308,15 +309,16 @@ class LocalSmsDb(private val context: Context) :
         timestamp: Long,
         isRead: Boolean = false,
         isOutgoing: Boolean = false
-    ) {
+    ): IngestedSmsResult {
         val contactMap = buildContactMap()
         val ruleMap = getAllSenderRules()
         val blockedSet = getBlockedSenders().toSet()
         val db = writableDatabase
         db.beginTransaction()
-        try {
-            insertMessageInternal(db, sender, body, timestamp, isRead, isOutgoing, contactMap, ruleMap, blockedSet)
+        return try {
+            val res = insertMessageInternal(db, sender, body, timestamp, isRead, isOutgoing, contactMap, ruleMap, blockedSet)
             db.setTransactionSuccessful()
+            res
         } finally {
             db.endTransaction()
         }
@@ -332,18 +334,20 @@ class LocalSmsDb(private val context: Context) :
         contactMap: Map<String, String>,
         ruleMap: Map<String, SmsCategory>,
         blockedSet: Set<String>
-    ) {
+    ): IngestedSmsResult {
         val norm = normalizeAddress(sender)
         val isSavedContact = contactMap.containsKey(norm)
         val displayName = contactMap[norm] ?: sender.trim()
 
-        val analysis = SmsIntelligenceEngine.analyze(sender, body)
-        val category = when {
+        val overrideCat = when {
             blockedSet.contains(norm) -> SmsCategory.SPAM
-            ruleMap.containsKey(norm) -> ruleMap[norm]!!
+            ruleMap.containsKey(norm) -> ruleMap[norm]
             isSavedContact -> SmsCategory.PERSONAL
-            else -> analysis.category
+            else -> null
         }
+
+        val analysis = SmsIntelligenceEngine.analyze(sender, body, overrideCat)
+        val finalCategory = overrideCat ?: analysis.category
 
         val cv = ContentValues().apply {
             put("sender", sender.trim())
@@ -351,7 +355,7 @@ class LocalSmsDb(private val context: Context) :
             put("display_name", displayName)
             put("body", body)
             put("timestamp", timestamp)
-            put("category", category.name)
+            put("category", finalCategory.name)
             put("is_read", if (isRead || blockedSet.contains(norm)) 1 else 0)
             put("is_outgoing", if (isOutgoing) 1 else 0)
             put("otp", analysis.otp)
@@ -359,13 +363,13 @@ class LocalSmsDb(private val context: Context) :
         db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
 
         if (!blockedSet.contains(norm)) {
-            analysis.transaction?.let { txn ->
+            if (analysis.amount != null && analysis.txnType != null) {
                 val tCv = ContentValues().apply {
-                    put("merchant", txn.merchant)
-                    put("account_last4", txn.accountLast4)
-                    put("amount", txn.amount)
-                    put("txn_type", txn.txnType)
-                    if (txn.balance != null) put("balance", txn.balance)
+                    put("merchant", analysis.merchant ?: displayName)
+                    put("account_last4", analysis.accountLast4 ?: "XXXX")
+                    put("amount", analysis.amount)
+                    put("txn_type", analysis.txnType)
+                    if (analysis.balance != null) put("balance", analysis.balance)
                     put("timestamp", timestamp)
                 }
                 db.insertWithOnConflict("transactions", null, tCv, SQLiteDatabase.CONFLICT_IGNORE)
@@ -382,6 +386,8 @@ class LocalSmsDb(private val context: Context) :
                 db.insertWithOnConflict("reminders", null, rCv, SQLiteDatabase.CONFLICT_IGNORE)
             }
         }
+
+        return IngestedSmsResult(category = finalCategory, otp = analysis.otp)
     }
 
     private fun getAllSenderRules(): Map<String, SmsCategory> {
@@ -768,7 +774,7 @@ class LocalSmsDb(private val context: Context) :
         return list
     }
 
-    fun exportAllAsJson(): String {
+    fun exportBackupJson(): String {
         val sb = StringBuilder("{\"messages\":[")
         readableDatabase.rawQuery("SELECT sender, body, timestamp, category, is_read, is_outgoing, is_starred FROM messages", null).use { c ->
             var first = true
@@ -784,7 +790,7 @@ class LocalSmsDb(private val context: Context) :
         return sb.toString()
     }
 
-    fun importFromJson(json: String) {
+    fun importBackupJson(json: String) {
         val regex = Regex("""\{"s":"(.*?)","b":"(.*?)","t":(\d+),"c":"(.*?)","r":(\d+),"o":(\d+),"st":(\d+)\}""")
         val db = writableDatabase
         db.beginTransaction()
