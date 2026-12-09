@@ -24,6 +24,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
@@ -43,6 +44,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var fabButton: View
     private lateinit var bottomNavViews: List<Triple<LinearLayout, TextView, View>>
+
+    private val bgExecutor = Executors.newSingleThreadExecutor()
+    private var cachedContacts: List<ContactEntry> = emptyList()
 
     private var mainSection = 0
     private var msgPillIndex = 0
@@ -68,7 +72,7 @@ class MainActivity : AppCompatActivity() {
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { syncAndRefresh() }
+    ) { syncAndRefresh(showToast = true) }
 
     private val defaultSmsRoleLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -344,6 +348,13 @@ class MainActivity : AppCompatActivity() {
         requestAppPermissions()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+            syncAndRefresh(showToast = false)
+        }
+    }
+
     private fun refreshScreen() {
         val inThread = (mainSection == 0 && activeThreadSender != null)
         backArrowBtn.visibility = if (inThread) View.VISIBLE else View.GONE
@@ -490,7 +501,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }
 
-            val isCommercial = thread.sender.contains("-") || thread.sender.all { it.isDigit() }
+            val isCommercial = thread.sender.contains("-") || thread.displayName.all { it.isDigit() }
             val badgeText = if (isCommercial) "#" else thread.displayName.firstOrNull()?.uppercase() ?: "?"
             val bgHex = avatarColors[Math.abs(thread.sender.hashCode()) % avatarColors.size]
 
@@ -810,7 +821,7 @@ class MainActivity : AppCompatActivity() {
         val options = arrayOf(
             "Cloud Backup & Restore (Google Drive)",
             "Set as Default SMS App",
-            "Sync Device Inbox Now",
+            "Sync All Old SMS & Contacts Now",
             "Auto-Delete OTPs after 24h: ${if (otpAutoDelete) "ON" else "OFF"}"
         )
         AlertDialog.Builder(this)
@@ -819,7 +830,7 @@ class MainActivity : AppCompatActivity() {
                 when (which) {
                     0 -> openCloudBackupDialog()
                     1 -> promptDefaultSmsApp()
-                    2 -> syncAndRefresh()
+                    2 -> syncAndRefresh(showToast = true)
                     3 -> {
                         val next = !otpAutoDelete
                         prefs.edit().putBoolean("auto_delete_otp_24h", next).apply()
@@ -886,23 +897,122 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openComposeSmsDialog() {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(48, 24, 48, 8)
+        if (cachedContacts.isEmpty()) {
+            cachedContacts = db.loadAllContacts()
         }
-        val toInput = EditText(this).apply { hint = "Phone number" }
-        val msgInput = EditText(this).apply { hint = "Message" }
-        box.addView(toInput)
-        box.addView(msgInput)
+
+        val rootBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(44, 24, 44, 12)
+        }
+
+        val toInput = EditText(this).apply {
+            hint = "Search contact name or enter phone number"
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+
+        val contactCountLabel = TextView(this).apply {
+            text = if (cachedContacts.isEmpty()) "No contacts loaded (allow Contacts permission)"
+            else "All Contacts (${cachedContacts.size})"
+            textSize = 12f
+            setTextColor(colorAccent)
+            setPadding(4, 14, 4, 8)
+        }
+
+        val contactScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 460)
+        }
+        val contactListLayout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        contactScroll.addView(contactListLayout)
+
+        val msgInput = EditText(this).apply {
+            hint = "Write your message..."
+            setPadding(0, 20, 0, 12)
+        }
+
+        var selectedNumber = ""
+
+        fun renderContactMatches(filter: String) {
+            contactListLayout.removeAllViews()
+            val q = filter.trim().lowercase()
+            val matches = if (q.isEmpty()) {
+                cachedContacts
+            } else {
+                cachedContacts.filter {
+                    it.name.lowercase().contains(q) || it.phone.contains(q)
+                }
+            }
+
+            if (matches.isEmpty()) {
+                contactListLayout.addView(TextView(this).apply {
+                    text = if (q.isNotEmpty()) "Send directly to \"$filter\"" else "No contacts found"
+                    textSize = 14f
+                    setTextColor(colorTextSecondary)
+                    setPadding(8, 20, 8, 20)
+                })
+                return
+            }
+
+            matches.forEach { contact ->
+                val itemRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(12, 18, 12, 18)
+                    setOnClickListener {
+                        selectedNumber = contact.phone
+                        toInput.setText("${contact.name} (${contact.phone})")
+                        toInput.setSelection(toInput.text.length)
+                        msgInput.requestFocus()
+                    }
+                }
+                itemRow.addView(TextView(this).apply {
+                    text = contact.name
+                    textSize = 15f
+                    setTypeface(null, Typeface.BOLD)
+                })
+                itemRow.addView(TextView(this).apply {
+                    text = contact.phone
+                    textSize = 13f
+                    setTextColor(colorTextSecondary)
+                })
+                contactListLayout.addView(itemRow)
+                contactListLayout.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+                    setBackgroundColor(colorBorder)
+                })
+            }
+        }
+
+        toInput.addTextChangedListener(object : TextWatcher {
+            override fun afterTextChanged(s: Editable?) {
+                val text = s?.toString().orEmpty()
+                if (!text.contains("(")) {
+                    selectedNumber = text.trim()
+                    renderContactMatches(text)
+                }
+            }
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+        })
+
+        renderContactMatches("")
+
+        rootBox.addView(toInput)
+        rootBox.addView(contactCountLabel)
+        rootBox.addView(contactScroll)
+        rootBox.addView(msgInput)
 
         AlertDialog.Builder(this)
             .setTitle("New Message")
-            .setView(box)
+            .setView(rootBox)
             .setPositiveButton("Send") { _, _ ->
-                val to = toInput.text.toString().trim()
+                val rawTo = if (selectedNumber.isNotEmpty()) selectedNumber else toInput.text.toString().trim()
                 val body = msgInput.text.toString().trim()
-                if (to.isNotEmpty() && body.isNotEmpty()) {
-                    sendSms(to, body)
+                if (rawTo.isNotEmpty() && body.isNotEmpty()) {
+                    sendSms(rawTo, body)
+                    activeThreadSender = db.normalizeAddress(rawTo)
+                    activeThreadName = db.resolveContactName(rawTo)
                     refreshScreen()
                 }
             }
@@ -970,14 +1080,27 @@ class MainActivity : AppCompatActivity() {
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
         val missing = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
-        if (missing.isEmpty()) syncAndRefresh() else permissionLauncher.launch(missing.toTypedArray())
+        if (missing.isEmpty()) syncAndRefresh(showToast = false) else permissionLauncher.launch(missing.toTypedArray())
     }
 
-    private fun syncAndRefresh() {
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
-            db.syncFromDeviceInbox(this)
+    private fun syncAndRefresh(showToast: Boolean) {
+        if (showToast) {
+            Toast.makeText(this, "Importing all SMS & contacts...", Toast.LENGTH_SHORT).show()
         }
-        refreshScreen()
+        bgExecutor.execute {
+            val contacts = db.loadAllContacts()
+            val count = if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+                db.syncFromDeviceInbox(this)
+            } else 0
+
+            runOnUiThread {
+                cachedContacts = contacts
+                refreshScreen()
+                if (showToast) {
+                    Toast.makeText(this, "Synced $count SMS & ${contacts.size} contacts", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
     }
 }
 
