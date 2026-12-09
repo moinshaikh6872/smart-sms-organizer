@@ -21,6 +21,7 @@ data class ThreadSummary(
     val lastTimestamp: Long,
     val unreadCount: Int,
     val hasStarred: Boolean,
+    val isPinned: Boolean,
     val otp: String?
 )
 
@@ -64,8 +65,17 @@ data class ContactEntry(
     val normalizedPhone: String
 )
 
+data class ScheduledSmsItem(
+    val id: Long,
+    val recipient: String,
+    val displayName: String,
+    val body: String,
+    val scheduledTime: Long,
+    val subscriptionId: Int
+)
+
 class LocalSmsDb(private val context: Context) :
-    SQLiteOpenHelper(context, "smart_sms_organizer.db", null, 2) {
+    SQLiteOpenHelper(context, "smart_sms_organizer.db", null, 3) {
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("""
@@ -80,17 +90,31 @@ class LocalSmsDb(private val context: Context) :
                 is_read INTEGER NOT NULL DEFAULT 0,
                 is_outgoing INTEGER NOT NULL DEFAULT 0,
                 is_starred INTEGER NOT NULL DEFAULT 0,
+                is_archived INTEGER NOT NULL DEFAULT 0,
                 otp TEXT,
                 UNIQUE(normalized_sender, timestamp, body) ON CONFLICT IGNORE
             )
         """)
-        db.execSQL("CREATE INDEX idx_msg_cat_time ON messages(category, timestamp DESC)")
+        db.execSQL("CREATE INDEX idx_msg_cat_time ON messages(category, is_archived, timestamp DESC)")
         db.execSQL("CREATE INDEX idx_msg_sender ON messages(normalized_sender, timestamp ASC)")
 
         db.execSQL("""
             CREATE TABLE sender_rules (
                 normalized_sender TEXT PRIMARY KEY,
-                category TEXT NOT NULL
+                category TEXT NOT NULL,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                is_blocked INTEGER NOT NULL DEFAULT 0
+            )
+        """)
+
+        db.execSQL("""
+            CREATE TABLE scheduled_sms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                recipient TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                body TEXT NOT NULL,
+                scheduled_time INTEGER NOT NULL,
+                subscription_id INTEGER NOT NULL DEFAULT -1
             )
         """)
 
@@ -123,6 +147,7 @@ class LocalSmsDb(private val context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         db.execSQL("DROP TABLE IF EXISTS messages")
         db.execSQL("DROP TABLE IF EXISTS sender_rules")
+        db.execSQL("DROP TABLE IF EXISTS scheduled_sms")
         db.execSQL("DROP TABLE IF EXISTS reminders")
         db.execSQL("DROP TABLE IF EXISTS transactions")
         onCreate(db)
@@ -200,6 +225,7 @@ class LocalSmsDb(private val context: Context) :
 
         val contactMap = buildContactMap()
         val ruleMap = getAllSenderRules()
+        val blockedSet = getBlockedSenders().toSet()
         val db = writableDatabase
         var importedCount = 0
 
@@ -211,7 +237,6 @@ class LocalSmsDb(private val context: Context) :
             Telephony.Sms.TYPE
         )
 
-        // Query ALL messages (Inbox=1, Sent=2, etc.) with NO row limit
         ctx.contentResolver.query(
             Telephony.Sms.CONTENT_URI,
             projection,
@@ -246,7 +271,8 @@ class LocalSmsDb(private val context: Context) :
                         isRead = isRead,
                         isOutgoing = isOutgoing,
                         contactMap = contactMap,
-                        ruleMap = ruleMap
+                        ruleMap = ruleMap,
+                        blockedSet = blockedSet
                     )
                     importedCount++
                 }
@@ -285,10 +311,11 @@ class LocalSmsDb(private val context: Context) :
     ) {
         val contactMap = buildContactMap()
         val ruleMap = getAllSenderRules()
+        val blockedSet = getBlockedSenders().toSet()
         val db = writableDatabase
         db.beginTransaction()
         try {
-            insertMessageInternal(db, sender, body, timestamp, isRead, isOutgoing, contactMap, ruleMap)
+            insertMessageInternal(db, sender, body, timestamp, isRead, isOutgoing, contactMap, ruleMap, blockedSet)
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -303,7 +330,8 @@ class LocalSmsDb(private val context: Context) :
         isRead: Boolean,
         isOutgoing: Boolean,
         contactMap: Map<String, String>,
-        ruleMap: Map<String, SmsCategory>
+        ruleMap: Map<String, SmsCategory>,
+        blockedSet: Set<String>
     ) {
         val norm = normalizeAddress(sender)
         val isSavedContact = contactMap.containsKey(norm)
@@ -311,6 +339,7 @@ class LocalSmsDb(private val context: Context) :
 
         val analysis = SmsIntelligenceEngine.analyze(sender, body)
         val category = when {
+            blockedSet.contains(norm) -> SmsCategory.SPAM
             ruleMap.containsKey(norm) -> ruleMap[norm]!!
             isSavedContact -> SmsCategory.PERSONAL
             else -> analysis.category
@@ -323,33 +352,35 @@ class LocalSmsDb(private val context: Context) :
             put("body", body)
             put("timestamp", timestamp)
             put("category", category.name)
-            put("is_read", if (isRead) 1 else 0)
+            put("is_read", if (isRead || blockedSet.contains(norm)) 1 else 0)
             put("is_outgoing", if (isOutgoing) 1 else 0)
             put("otp", analysis.otp)
         }
         db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
 
-        analysis.transaction?.let { txn ->
-            val tCv = ContentValues().apply {
-                put("merchant", txn.merchant)
-                put("account_last4", txn.accountLast4)
-                put("amount", txn.amount)
-                put("txn_type", txn.txnType)
-                if (txn.balance != null) put("balance", txn.balance)
-                put("timestamp", timestamp)
+        if (!blockedSet.contains(norm)) {
+            analysis.transaction?.let { txn ->
+                val tCv = ContentValues().apply {
+                    put("merchant", txn.merchant)
+                    put("account_last4", txn.accountLast4)
+                    put("amount", txn.amount)
+                    put("txn_type", txn.txnType)
+                    if (txn.balance != null) put("balance", txn.balance)
+                    put("timestamp", timestamp)
+                }
+                db.insertWithOnConflict("transactions", null, tCv, SQLiteDatabase.CONFLICT_IGNORE)
             }
-            db.insertWithOnConflict("transactions", null, tCv, SQLiteDatabase.CONFLICT_IGNORE)
-        }
 
-        analysis.reminder?.let { rem ->
-            val rCv = ContentValues().apply {
-                put("title", rem.title)
-                put("subtitle", rem.subtitle)
-                put("event_date", rem.eventDate)
-                put("type", rem.type)
-                put("is_done", 0)
+            analysis.reminder?.let { rem ->
+                val rCv = ContentValues().apply {
+                    put("title", rem.title)
+                    put("subtitle", rem.subtitle)
+                    put("event_date", rem.eventDate)
+                    put("type", rem.type)
+                    put("is_done", 0)
+                }
+                db.insertWithOnConflict("reminders", null, rCv, SQLiteDatabase.CONFLICT_IGNORE)
             }
-            db.insertWithOnConflict("reminders", null, rCv, SQLiteDatabase.CONFLICT_IGNORE)
         }
     }
 
@@ -366,20 +397,91 @@ class LocalSmsDb(private val context: Context) :
         return map
     }
 
+    private fun getPinnedSenders(): Set<String> {
+        val set = HashSet<String>()
+        readableDatabase.rawQuery("SELECT normalized_sender FROM sender_rules WHERE is_pinned = 1", null)
+            .use { c ->
+                while (c.moveToNext()) set.add(c.getString(0))
+            }
+        return set
+    }
+
+    fun getBlockedSenders(): List<String> {
+        val list = mutableListOf<String>()
+        readableDatabase.rawQuery("SELECT normalized_sender FROM sender_rules WHERE is_blocked = 1", null)
+            .use { c ->
+                while (c.moveToNext()) list.add(c.getString(0))
+            }
+        return list
+    }
+
+    fun setBlocked(senderOrNorm: String, blocked: Boolean) {
+        val norm = normalizeAddress(senderOrNorm)
+        val db = writableDatabase
+        val cat = if (blocked) SmsCategory.SPAM.name else SmsCategory.PERSONAL.name
+        db.execSQL(
+            """
+            INSERT INTO sender_rules (normalized_sender, category, is_pinned, is_blocked)
+            VALUES (?, ?, 0, ?)
+            ON CONFLICT(normalized_sender) DO UPDATE SET is_blocked = ?, category = ?
+            """,
+            arrayOf(norm, cat, if (blocked) 1 else 0, if (blocked) 1 else 0, cat)
+        )
+        val msgCv = ContentValues().apply { put("category", cat) }
+        db.update("messages", msgCv, "normalized_sender = ?", arrayOf(norm))
+    }
+
+    fun togglePinThread(senderOrNorm: String) {
+        val norm = normalizeAddress(senderOrNorm)
+        val currentlyPinned = getPinnedSenders().contains(norm)
+        val nextPin = if (currentlyPinned) 0 else 1
+        writableDatabase.execSQL(
+            """
+            INSERT INTO sender_rules (normalized_sender, category, is_pinned, is_blocked)
+            VALUES (?, 'PERSONAL', ?, 0)
+            ON CONFLICT(normalized_sender) DO UPDATE SET is_pinned = ?
+            """,
+            arrayOf(norm, nextPin, nextPin)
+        )
+    }
+
+    fun setThreadArchived(senderOrNorm: String, archived: Boolean) {
+        val norm = normalizeAddress(senderOrNorm)
+        val cv = ContentValues().apply { put("is_archived", if (archived) 1 else 0) }
+        writableDatabase.update("messages", cv, "normalized_sender = ?", arrayOf(norm))
+    }
+
+    fun deleteThread(senderOrNorm: String) {
+        val norm = normalizeAddress(senderOrNorm)
+        writableDatabase.delete("messages", "normalized_sender = ?", arrayOf(norm))
+    }
+
+    fun markAllReadInCategory(category: SmsCategory) {
+        val cv = ContentValues().apply { put("is_read", 1) }
+        writableDatabase.update("messages", cv, "category = ?", arrayOf(category.name))
+    }
+
     fun getGroupedThreads(
         category: SmsCategory?,
         starredOnly: Boolean,
-        query: String
+        query: String,
+        archivedOnly: Boolean = false
     ): List<ThreadSummary> {
         val result = mutableListOf<ThreadSummary>()
         val args = mutableListOf<String>()
         val whereClauses = mutableListOf<String>()
+        val pinnedSet = getPinnedSenders()
 
-        if (starredOnly) {
-            whereClauses.add("is_starred = 1")
-        } else if (category != null) {
-            whereClauses.add("category = ?")
-            args.add(category.name)
+        if (archivedOnly) {
+            whereClauses.add("is_archived = 1")
+        } else {
+            whereClauses.add("is_archived = 0")
+            if (starredOnly) {
+                whereClauses.add("is_starred = 1")
+            } else if (category != null) {
+                whereClauses.add("category = ?")
+                args.add(category.name)
+            }
         }
 
         if (query.isNotBlank()) {
@@ -390,7 +492,7 @@ class LocalSmsDb(private val context: Context) :
             args.add(q)
         }
 
-        val whereSql = if (whereClauses.isEmpty()) "" else "WHERE ${whereClauses.joinToString(" AND ")}"
+        val whereSql = "WHERE ${whereClauses.joinToString(" AND ")}"
         val sql = """
             SELECT normalized_sender, sender, display_name, body, timestamp, is_read, is_starred, otp
             FROM messages
@@ -432,11 +534,16 @@ class LocalSmsDb(private val context: Context) :
                     lastTimestamp = latest.timestamp,
                     unreadCount = unread,
                     hasStarred = anyStar,
+                    isPinned = pinnedSet.contains(norm),
                     otp = recentOtp
                 )
             )
         }
-        return result
+
+        return result.sortedWith(
+            compareByDescending<ThreadSummary> { it.isPinned }
+                .thenByDescending { it.lastTimestamp }
+        )
     }
 
     private data class SmsRowRaw(
@@ -478,9 +585,9 @@ class LocalSmsDb(private val context: Context) :
         return list
     }
 
-    fun markThreadRead(senderOrNorm: String) {
+    fun markThreadRead(senderOrNorm: String, read: Boolean = true) {
         val norm = normalizeAddress(senderOrNorm)
-        val cv = ContentValues().apply { put("is_read", 1) }
+        val cv = ContentValues().apply { put("is_read", if (read) 1 else 0) }
         writableDatabase.update("messages", cv, "normalized_sender = ?", arrayOf(norm))
     }
 
@@ -492,19 +599,21 @@ class LocalSmsDb(private val context: Context) :
     fun setSenderRuleAndMove(senderOrNorm: String, category: SmsCategory) {
         val norm = normalizeAddress(senderOrNorm)
         val db = writableDatabase
-        val ruleCv = ContentValues().apply {
-            put("normalized_sender", norm)
-            put("category", category.name)
-        }
-        db.insertWithOnConflict("sender_rules", null, ruleCv, SQLiteDatabase.CONFLICT_REPLACE)
-
+        db.execSQL(
+            """
+            INSERT INTO sender_rules (normalized_sender, category, is_pinned, is_blocked)
+            VALUES (?, ?, 0, 0)
+            ON CONFLICT(normalized_sender) DO UPDATE SET category = ?
+            """,
+            arrayOf(norm, category.name, category.name)
+        )
         val msgCv = ContentValues().apply { put("category", category.name) }
         db.update("messages", msgCv, "normalized_sender = ?", arrayOf(norm))
     }
 
     fun hasUnread(category: SmsCategory): Boolean {
         readableDatabase.rawQuery(
-            "SELECT 1 FROM messages WHERE category = ? AND is_read = 0 LIMIT 1",
+            "SELECT 1 FROM messages WHERE category = ? AND is_archived = 0 AND is_read = 0 LIMIT 1",
             arrayOf(category.name)
         ).use { return it.moveToFirst() }
     }
@@ -516,6 +625,43 @@ class LocalSmsDb(private val context: Context) :
             "otp IS NOT NULL AND is_starred = 0 AND timestamp < ?",
             arrayOf(cutoff.toString())
         )
+    }
+
+    fun addScheduledSms(recipient: String, displayName: String, body: String, scheduledTime: Long, subId: Int): Long {
+        val cv = ContentValues().apply {
+            put("recipient", recipient)
+            put("display_name", displayName)
+            put("body", body)
+            put("scheduled_time", scheduledTime)
+            put("subscription_id", subId)
+        }
+        return writableDatabase.insert("scheduled_sms", null, cv)
+    }
+
+    fun getScheduledSmsList(): List<ScheduledSmsItem> {
+        val list = mutableListOf<ScheduledSmsItem>()
+        readableDatabase.rawQuery(
+            "SELECT id, recipient, display_name, body, scheduled_time, subscription_id FROM scheduled_sms ORDER BY scheduled_time ASC",
+            null
+        ).use { c ->
+            while (c.moveToNext()) {
+                list.add(
+                    ScheduledSmsItem(
+                        id = c.getLong(0),
+                        recipient = c.getString(1),
+                        displayName = c.getString(2),
+                        body = c.getString(3),
+                        scheduledTime = c.getLong(4),
+                        subscriptionId = c.getInt(5)
+                    )
+                )
+            }
+        }
+        return list
+    }
+
+    fun deleteScheduledSms(id: Long) {
+        writableDatabase.delete("scheduled_sms", "id = ?", arrayOf(id.toString()))
     }
 
     fun getReminders(history: Boolean): List<ReminderItem> {
@@ -603,7 +749,7 @@ class LocalSmsDb(private val context: Context) :
     fun getRecentTransactions(): List<TransactionItem> {
         val list = mutableListOf<TransactionItem>()
         readableDatabase.rawQuery(
-            "SELECT id, merchant, account_last4, amount, txn_type, timestamp FROM transactions ORDER BY timestamp DESC LIMIT 200",
+            "SELECT id, merchant, account_last4, amount, txn_type, timestamp FROM transactions ORDER BY timestamp DESC LIMIT 300",
             null
         ).use { c ->
             while (c.moveToNext()) {
