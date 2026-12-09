@@ -26,7 +26,7 @@
                 <data android:scheme="sms" />
                 <data android:scheme="smsto" />
                 <data android:scheme="mms" />
-                <data:scheme="mmsto" />
+                <data android:scheme="mmsto" />
             </intent-filter>
         </activity>
 
