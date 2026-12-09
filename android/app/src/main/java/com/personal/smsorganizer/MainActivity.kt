@@ -1,0 +1,1061 @@
+package com.personal.smsorganizer
+
+import android.Manifest
+import android.app.role.RoleManager
+import android.content.*
+import android.content.pm.PackageManager
+import android.graphics.*
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
+import android.os.Bundle
+import android.provider.Telephony
+import android.telephony.SmsManager
+import android.text.Editable
+import android.text.InputType
+import android.text.TextUtils
+import android.text.TextWatcher
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.*
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import java.text.SimpleDateFormat
+import java.util.*
+
+class MainActivity : AppCompatActivity() {
+
+    private lateinit var db: LocalSmsDb
+    private lateinit var headerTitle: TextView
+    private lateinit var backArrowBtn: TextView
+    private lateinit var searchIconBtn: TextView
+    private lateinit var searchInput: EditText
+    private lateinit var pillScroll: HorizontalScrollView
+    private lateinit var pillRow: LinearLayout
+    private lateinit var creamBanner: LinearLayout
+    private lateinit var bannerText: TextView
+    private lateinit var listScroll: ScrollView
+    private lateinit var listContainer: LinearLayout
+    private lateinit var chatReplyBar: LinearLayout
+    private lateinit var chatReplyInput: EditText
+    private lateinit var bottomBar: LinearLayout
+    private lateinit var fabButton: View
+    private lateinit var bottomNavViews: List<Triple<LinearLayout, TextView, View>>
+
+    private var mainSection = 0
+    private var msgPillIndex = 0
+    private var remPillIndex = 0
+    private var finPillIndex = 0
+    private var activeThreadSender: String? = null
+    private var activeThreadName: String? = null
+    private var bannerDismissed = false
+    private var searchOpen = false
+    private var searchQuery = ""
+    private var pendingBackupPin = ""
+    private var pendingRestorePin = ""
+
+    private val colorBg = Color.parseColor("#000000")
+    private val colorSurface = Color.parseColor("#141519")
+    private val colorAccent = Color.parseColor("#7E91D8")
+    private val colorBorder = Color.parseColor("#2E313A")
+    private val colorDivider = Color.parseColor("#1C1E24")
+    private val colorTextPrimary = Color.parseColor("#F2F3F7")
+    private val colorTextSecondary = Color.parseColor("#9BA0AE")
+    private val colorUnreadDot = Color.parseColor("#E57373")
+    private val colorCreamBanner = Color.parseColor("#F3E5C8")
+
+    private val permissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { syncAndRefresh() }
+
+    private val defaultSmsRoleLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { refreshScreen() }
+
+    private val createCloudBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        uri ?: return@registerForActivityResult
+        CloudBackupManager.saveCloudTarget(this, uri, pendingBackupPin)
+        val ok = CloudBackupManager.syncToSavedCloudUri(this, db)
+        refreshScreen()
+        Toast.makeText(this, if (ok) "Encrypted Cloud Backup linked & synced!" else "Backup write failed", Toast.LENGTH_SHORT).show()
+    }
+
+    private val restoreCloudBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        uri ?: return@registerForActivityResult
+        val ok = CloudBackupManager.restoreFromUri(this, uri, pendingRestorePin, db)
+        refreshScreen()
+        Toast.makeText(this, if (ok) "Cloud backup restored!" else "Wrong PIN or invalid backup file", Toast.LENGTH_LONG).show()
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.statusBarColor = Color.parseColor("#171126")
+        window.navigationBarColor = colorSurface
+        db = LocalSmsDb(this)
+
+        val prefs = getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("auto_delete_otp_24h", true)) {
+            db.purgeExpiredOtps(24L)
+        }
+
+        val root = FrameLayout(this).apply { setBackgroundColor(colorBg) }
+
+        val mainCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+        }
+
+        val headerWrapper = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                intArrayOf(Color.parseColor("#1A122B"), colorBg)
+            )
+            setPadding(40, 44, 32, 12)
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        backArrowBtn = TextView(this).apply {
+            text = "←"
+            textSize = 24f
+            setTextColor(colorTextPrimary)
+            setPadding(0, 4, 28, 4)
+            visibility = View.GONE
+            setOnClickListener {
+                activeThreadSender = null
+                activeThreadName = null
+                refreshScreen()
+            }
+        }
+        headerTitle = TextView(this).apply {
+            text = "Messages"
+            textSize = 26f
+            setTextColor(colorTextPrimary)
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        searchIconBtn = TextView(this).apply {
+            text = "⌕"
+            textSize = 26f
+            setTextColor(colorTextPrimary)
+            setPadding(24, 4, 24, 4)
+            setOnClickListener {
+                searchOpen = !searchOpen
+                searchInput.visibility = if (searchOpen) View.VISIBLE else View.GONE
+                if (!searchOpen) {
+                    searchInput.setText("")
+                    searchQuery = ""
+                }
+                refreshScreen()
+            }
+        }
+        val menuBtn = TextView(this).apply {
+            text = "⋮"
+            textSize = 22f
+            setTextColor(colorTextPrimary)
+            setPadding(20, 4, 12, 4)
+            setOnClickListener { showOverflowMenu() }
+        }
+        topBar.addView(backArrowBtn)
+        topBar.addView(headerTitle)
+        topBar.addView(searchIconBtn)
+        topBar.addView(menuBtn)
+        headerWrapper.addView(topBar)
+
+        searchInput = EditText(this).apply {
+            hint = "Search messages, contacts, or senders..."
+            setHintTextColor(colorTextSecondary)
+            setTextColor(colorTextPrimary)
+            visibility = View.GONE
+            addTextChangedListener(object : TextWatcher {
+                override fun afterTextChanged(s: Editable?) {
+                    searchQuery = s?.toString() ?: ""
+                    renderBodyOnly()
+                }
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+            })
+        }
+        headerWrapper.addView(searchInput)
+
+        pillScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 22, 0, 8)
+        }
+        pillRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        pillScroll.addView(pillRow)
+        headerWrapper.addView(pillScroll)
+        mainCol.addView(headerWrapper)
+
+        creamBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(36, 28, 28, 28)
+            background = GradientDrawable().apply {
+                cornerRadius = 28f
+                setColor(colorCreamBanner)
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(36, 8, 36, 12)
+            }
+            setOnClickListener { openCloudBackupDialog() }
+        }
+        bannerText = TextView(this).apply {
+            text = "Protect your SMS history & Finance Passbook. Tap here to link your encrypted Google Drive auto-backup."
+            textSize = 14f
+            setTextColor(Color.parseColor("#241E14"))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val closeBannerBtn = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.parseColor("#3B3222"))
+            setPadding(20, 0, 4, 8)
+            setOnClickListener {
+                bannerDismissed = true
+                creamBanner.visibility = View.GONE
+            }
+        }
+        creamBanner.addView(bannerText)
+        creamBanner.addView(closeBannerBtn)
+        mainCol.addView(creamBanner)
+
+        listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        listContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 8, 36, 180)
+        }
+        listScroll.addView(listContainer)
+        mainCol.addView(listScroll)
+
+        chatReplyBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(colorSurface)
+            setPadding(28, 16, 28, 20)
+            visibility = View.GONE
+        }
+        chatReplyInput = EditText(this).apply {
+            hint = "Text message"
+            setHintTextColor(colorTextSecondary)
+            setTextColor(colorTextPrimary)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val sendReplyBtn = TextView(this).apply {
+            text = "Send"
+            textSize = 14f
+            setTextColor(Color.parseColor("#0D101B"))
+            setTypeface(null, Typeface.BOLD)
+            setPadding(32, 18, 32, 18)
+            background = GradientDrawable().apply {
+                cornerRadius = 999f
+                setColor(colorAccent)
+            }
+            setOnClickListener {
+                val dest = activeThreadSender ?: return@setOnClickListener
+                val msg = chatReplyInput.text.toString().trim()
+                if (msg.isNotEmpty()) {
+                    sendSms(dest, msg)
+                    chatReplyInput.setText("")
+                    renderBodyOnly()
+                }
+            }
+        }
+        chatReplyBar.addView(chatReplyInput)
+        chatReplyBar.addView(sendReplyBtn)
+        mainCol.addView(chatReplyBar)
+
+        bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(colorSurface)
+            setPadding(0, 18, 0, 22)
+        }
+        val labels = listOf("Messages", "Reminders", "Finance")
+        bottomNavViews = labels.mapIndexed { idx, label ->
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                setOnClickListener {
+                    mainSection = idx
+                    activeThreadSender = null
+                    refreshScreen()
+                }
+            }
+            val iconCanvas = NavIconView(this, idx).apply {
+                layoutParams = LinearLayout.LayoutParams(68, 56)
+            }
+            val labelView = TextView(this).apply {
+                text = label
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(0, 6, 0, 6)
+            }
+            val indicator = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(44, 6)
+                background = GradientDrawable().apply {
+                    cornerRadius = 6f
+                    setColor(colorAccent)
+                }
+            }
+            col.addView(iconCanvas)
+            col.addView(labelView)
+            col.addView(indicator)
+            bottomBar.addView(col)
+            Triple(col, labelView, indicator)
+        }
+        mainCol.addView(bottomBar)
+        root.addView(mainCol)
+
+        fabButton = TextView(this).apply {
+            text = "✎"
+            textSize = 22f
+            setTextColor(Color.parseColor("#0E1220"))
+            gravity = Gravity.CENTER
+            background = GradientDrawable().apply {
+                cornerRadius = 42f
+                setColor(colorAccent)
+            }
+            layoutParams = FrameLayout.LayoutParams(148, 148).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+                setMargins(0, 0, 48, 210)
+            }
+            setOnClickListener {
+                if (mainSection == 1) openAddReminderDialog()
+                else openComposeSmsDialog()
+            }
+        }
+        root.addView(fabButton)
+
+        setContentView(root)
+        requestAppPermissions()
+    }
+
+    private fun refreshScreen() {
+        val inThread = (mainSection == 0 && activeThreadSender != null)
+        backArrowBtn.visibility = if (inThread) View.VISIBLE else View.GONE
+        pillScroll.visibility = if (inThread) View.GONE else View.VISIBLE
+        searchIconBtn.visibility = if (mainSection == 0 && !inThread) View.VISIBLE else View.GONE
+        bottomBar.visibility = if (inThread) View.GONE else View.VISIBLE
+        chatReplyBar.visibility = if (inThread) View.VISIBLE else View.GONE
+        fabButton.visibility = if (inThread || mainSection == 2) View.GONE else View.VISIBLE
+        (fabButton as TextView).text = if (mainSection == 1) "+" else "✎"
+
+        headerTitle.text = if (inThread) (activeThreadName ?: activeThreadSender)
+        else listOf("Messages", "Reminders", "Finance")[mainSection]
+
+        val hasCloud = CloudBackupManager.getSavedCloudUri(this) != null
+        creamBanner.visibility = if (!inThread && mainSection == 0 && !bannerDismissed && !hasCloud) View.VISIBLE else View.GONE
+
+        bottomNavViews.forEachIndexed { idx, (col, labelView, indicator) ->
+            val active = idx == mainSection
+            (col.getChildAt(0) as NavIconView).isActive = active
+            col.getChildAt(0).invalidate()
+            labelView.setTextColor(if (active) colorAccent else colorTextSecondary)
+            labelView.setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+            indicator.visibility = if (active) View.VISIBLE else View.INVISIBLE
+        }
+
+        if (!inThread) renderPills()
+        renderBodyOnly()
+    }
+
+    private fun renderPills() {
+        pillRow.removeAllViews()
+        when (mainSection) {
+            0 -> {
+                val pills = listOf(
+                    Triple("Personal", false, 0),
+                    Triple("Transactions", db.hasUnread(SmsCategory.TRANSACTIONS), 1),
+                    Triple("Promotions", db.hasUnread(SmsCategory.PROMOTIONS), 2),
+                    Triple("Starred", false, 3),
+                    Triple("Spam", db.hasUnread(SmsCategory.SPAM), 4)
+                )
+                pills.forEach { (label, dot, index) ->
+                    pillRow.addView(makePill(label, msgPillIndex == index, dot) {
+                        msgPillIndex = index
+                        refreshScreen()
+                    })
+                }
+            }
+            1 -> {
+                listOf("All Reminders", "History").forEachIndexed { index, label ->
+                    pillRow.addView(makePill(label, remPillIndex == index, false) {
+                        remPillIndex = index
+                        refreshScreen()
+                    })
+                }
+            }
+            2 -> {
+                listOf("Accounts", "Transactions").forEachIndexed { index, label ->
+                    pillRow.addView(makePill(label, finPillIndex == index, false) {
+                        finPillIndex = index
+                        refreshScreen()
+                    })
+                }
+            }
+        }
+    }
+
+    private fun makePill(label: String, active: Boolean, showDot: Boolean, onClick: () -> Unit): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(42, 20, 42, 20)
+            background = GradientDrawable().apply {
+                cornerRadius = 999f
+                if (active) setColor(colorAccent)
+                else {
+                    setColor(Color.TRANSPARENT)
+                    setStroke(2, colorBorder)
+                }
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, 0, 20, 0)
+            }
+            setOnClickListener { onClick() }
+        }
+        box.addView(TextView(this).apply {
+            text = label
+            textSize = 14f
+            setTextColor(if (active) Color.parseColor("#0D101B") else colorTextPrimary)
+            setTypeface(null, if (active) Typeface.BOLD else Typeface.NORMAL)
+        })
+        if (showDot && !active) {
+            box.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(14, 14).apply { setMargins(12, 0, 0, 12) }
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(colorUnreadDot)
+                }
+            })
+        }
+        return box
+    }
+
+    private fun renderBodyOnly() {
+        listContainer.removeAllViews()
+        when {
+            mainSection == 0 && activeThreadSender != null -> renderThreadMessages(activeThreadSender!!)
+            mainSection == 0 -> renderGroupedThreads()
+            mainSection == 1 -> renderRemindersList()
+            else -> renderFinanceList()
+        }
+    }
+
+    private fun renderGroupedThreads() {
+        val rows = when (msgPillIndex) {
+            0 -> db.getGroupedThreads(SmsCategory.PERSONAL, false, searchQuery)
+            1 -> db.getGroupedThreads(SmsCategory.TRANSACTIONS, false, searchQuery)
+            2 -> db.getGroupedThreads(SmsCategory.PROMOTIONS, false, searchQuery)
+            3 -> db.getGroupedThreads(null, true, searchQuery)
+            else -> db.getGroupedThreads(SmsCategory.SPAM, false, searchQuery)
+        }
+
+        if (rows.isEmpty()) {
+            listContainer.addView(makeCactusEmptyState("No messages here yet"))
+            return
+        }
+
+        val fmt = SimpleDateFormat("dd MMM", Locale.getDefault())
+        val avatarColors = listOf("#2D1E40", "#13363A", "#3A2229", "#1F2D42", "#2C331E")
+
+        rows.forEach { thread ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, 26, 0, 26)
+                setOnClickListener {
+                    db.markThreadRead(thread.sender)
+                    activeThreadSender = thread.sender
+                    activeThreadName = thread.displayName
+                    refreshScreen()
+                }
+                setOnLongClickListener {
+                    openMoveSenderDialog(thread.sender, thread.displayName)
+                    true
+                }
+            }
+
+            val isCommercial = thread.sender.contains("-") || thread.sender.all { it.isDigit() }
+            val badgeText = if (isCommercial) "#" else thread.displayName.firstOrNull()?.uppercase() ?: "?"
+            val bgHex = avatarColors[Math.abs(thread.sender.hashCode()) % avatarColors.size]
+
+            val avatar = TextView(this).apply {
+                text = badgeText
+                textSize = 17f
+                setTextColor(colorAccent)
+                setTypeface(null, Typeface.BOLD)
+                gravity = Gravity.CENTER
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor(bgHex))
+                }
+                layoutParams = LinearLayout.LayoutParams(112, 112).apply { setMargins(0, 0, 32, 0) }
+            }
+
+            val textCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val topLine = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            topLine.addView(TextView(this).apply {
+                val star = if (thread.hasStarred) "★ " else ""
+                text = "$star${thread.displayName}"
+                textSize = 16f
+                setTextColor(colorTextPrimary)
+                setTypeface(null, if (thread.unreadCount > 0) Typeface.BOLD else Typeface.NORMAL)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            })
+            topLine.addView(TextView(this).apply {
+                text = fmt.format(Date(thread.lastTimestamp))
+                textSize = 12f
+                setTextColor(colorTextSecondary)
+            })
+            textCol.addView(topLine)
+
+            textCol.addView(TextView(this).apply {
+                text = thread.lastBody.replace("\n", " ")
+                textSize = 14f
+                setTextColor(if (thread.unreadCount > 0) colorTextPrimary else colorTextSecondary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, 6, 0, 0)
+            })
+
+            if (thread.otp != null) {
+                textCol.addView(TextView(this).apply {
+                    text = "Copy ${thread.otp}"
+                    textSize = 12f
+                    setTextColor(Color.parseColor("#0D101B"))
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(24, 10, 24, 10)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 999f
+                        setColor(colorAccent)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(0, 12, 0, 0)
+                    }
+                    setOnClickListener {
+                        val cb = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        cb.setPrimaryClip(ClipData.newPlainText("OTP", thread.otp))
+                        Toast.makeText(this@MainActivity, "Copied ${thread.otp}", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+
+            row.addView(avatar)
+            row.addView(textCol)
+            listContainer.addView(row)
+
+            listContainer.addView(View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 2).apply { setMargins(144, 0, 0, 0) }
+                setBackgroundColor(colorDivider)
+            })
+        }
+    }
+
+    private fun renderThreadMessages(sender: String) {
+        val msgs = db.getMessagesForSender(sender)
+        val fmt = SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault())
+
+        msgs.forEach { sms ->
+            val wrapper = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = if (sms.isOutgoing) Gravity.END else Gravity.START
+                setPadding(0, 10, 0, 10)
+            }
+            val bubble = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(30, 22, 30, 22)
+                background = GradientDrawable().apply {
+                    cornerRadius = 28f
+                    setColor(if (sms.isOutgoing) Color.parseColor("#253052") else colorSurface)
+                }
+                setOnLongClickListener {
+                    db.toggleStar(sms.id, !sms.isStarred)
+                    renderBodyOnly()
+                    Toast.makeText(this@MainActivity, if (!sms.isStarred) "Starred" else "Unstarred", Toast.LENGTH_SHORT).show()
+                    true
+                }
+            }
+            bubble.addView(TextView(this).apply {
+                text = sms.body
+                textSize = 15f
+                setTextColor(colorTextPrimary)
+            })
+            bubble.addView(TextView(this).apply {
+                val star = if (sms.isStarred) " ★" else ""
+                text = "${fmt.format(Date(sms.timestamp))}$star"
+                textSize = 11f
+                setTextColor(colorTextSecondary)
+                setPadding(0, 8, 0, 0)
+            })
+            wrapper.addView(bubble)
+            listContainer.addView(wrapper)
+        }
+        listScroll.post { listScroll.fullScroll(View.FOCUS_DOWN) }
+    }
+
+    private fun renderRemindersList() {
+        val items = db.getReminders(history = (remPillIndex == 1))
+        if (items.isEmpty()) {
+            listContainer.addView(makeCactusEmptyState("No reminders in sight"))
+            return
+        }
+
+        items.forEach { rem ->
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(32, 28, 32, 28)
+                background = GradientDrawable().apply {
+                    cornerRadius = 28f
+                    setColor(colorSurface)
+                    setStroke(2, colorBorder)
+                }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    setMargins(0, 12, 0, 12)
+                }
+            }
+            card.addView(TextView(this).apply {
+                text = "${rem.type}  •  ${rem.eventDate}"
+                textSize = 12f
+                setTextColor(colorAccent)
+                setTypeface(null, Typeface.BOLD)
+            })
+            card.addView(TextView(this).apply {
+                text = rem.title
+                textSize = 17f
+                setTextColor(colorTextPrimary)
+                setTypeface(null, Typeface.BOLD)
+                setPadding(0, 8, 0, 4)
+            })
+            card.addView(TextView(this).apply {
+                text = rem.subtitle
+                textSize = 13f
+                setTextColor(colorTextSecondary)
+            })
+            if (!rem.isDone) {
+                card.addView(TextView(this).apply {
+                    text = "Mark Done"
+                    textSize = 13f
+                    setTextColor(Color.parseColor("#0D101B"))
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(28, 12, 28, 12)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 999f
+                        setColor(colorAccent)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(0, 16, 0, 0)
+                    }
+                    setOnClickListener {
+                        db.dismissReminder(rem.id)
+                        refreshScreen()
+                    }
+                })
+            }
+            listContainer.addView(card)
+        }
+    }
+
+    private fun renderFinanceList() {
+        val (debit, credit) = db.getPassbookTotals()
+        val summary = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(36, 32, 36, 32)
+            background = GradientDrawable().apply {
+                cornerRadius = 32f
+                setColor(colorSurface)
+                setStroke(2, colorBorder)
+            }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                setMargins(0, 12, 0, 20)
+            }
+        }
+        summary.addView(TextView(this).apply {
+            text = "Passbook Overview"
+            textSize = 13f
+            setTextColor(colorAccent)
+            setTypeface(null, Typeface.BOLD)
+        })
+        summary.addView(TextView(this).apply {
+            text = "Spent: ₹${"%.2f".format(debit)}   •   Received: ₹${"%.2f".format(credit)}"
+            textSize = 17f
+            setTextColor(colorTextPrimary)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(0, 10, 0, 0)
+        })
+        listContainer.addView(summary)
+
+        if (finPillIndex == 0) {
+            val accounts = db.getAccountSummaries()
+            if (accounts.isEmpty()) {
+                listContainer.addView(makeCactusEmptyState("No bank or UPI accounts detected yet"))
+                return
+            }
+            accounts.forEach { acc ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(32, 28, 32, 28)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 28f
+                        setColor(colorSurface)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(0, 10, 0, 10)
+                    }
+                }
+                card.addView(TextView(this).apply {
+                    text = "A/C ••${acc.account}"
+                    textSize = 16f
+                    setTextColor(colorTextPrimary)
+                    setTypeface(null, Typeface.BOLD)
+                })
+                val balStr = if (acc.latestBalance != null) "Available Balance: ₹${"%.2f".format(acc.latestBalance)}" else "Available Balance: N/A"
+                card.addView(TextView(this).apply {
+                    text = "$balStr\nTotal Debited: ₹${"%.2f".format(acc.totalSpent)}"
+                    textSize = 13f
+                    setTextColor(colorTextSecondary)
+                    setPadding(0, 8, 0, 0)
+                })
+                listContainer.addView(card)
+            }
+        } else {
+            val txns = db.getRecentTransactions()
+            if (txns.isEmpty()) {
+                listContainer.addView(makeCactusEmptyState("No transactions recorded yet"))
+                return
+            }
+            val fmt = SimpleDateFormat("dd MMM", Locale.getDefault())
+            txns.forEach { t ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(28, 24, 28, 24)
+                    background = GradientDrawable().apply {
+                        cornerRadius = 24f
+                        setColor(colorSurface)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                        setMargins(0, 8, 0, 8)
+                    }
+                }
+                val left = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                left.addView(TextView(this).apply {
+                    text = t.merchant
+                    textSize = 15f
+                    setTextColor(colorTextPrimary)
+                    setTypeface(null, Typeface.BOLD)
+                })
+                left.addView(TextView(this).apply {
+                    text = "A/C ••${t.accountLast4}  •  ${fmt.format(Date(t.timestamp))}"
+                    textSize = 12f
+                    setTextColor(colorTextSecondary)
+                })
+                val right = TextView(this).apply {
+                    val sign = if (t.txnType == "DEBIT") "-" else "+"
+                    text = "$sign₹${"%.2f".format(t.amount)}"
+                    textSize = 15f
+                    setTextColor(if (t.txnType == "DEBIT") Color.parseColor("#E57373") else Color.parseColor("#81C784"))
+                    setTypeface(null, Typeface.BOLD)
+                }
+                card.addView(left)
+                card.addView(right)
+                listContainer.addView(card)
+            }
+        }
+    }
+
+    private fun makeCactusEmptyState(message: String): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(0, 220, 0, 120)
+            addView(CactusArtView(this@MainActivity).apply {
+                layoutParams = LinearLayout.LayoutParams(340, 340)
+            })
+            addView(TextView(this@MainActivity).apply {
+                text = message
+                textSize = 16f
+                setTextColor(colorTextSecondary)
+                gravity = Gravity.CENTER
+                setPadding(0, 24, 0, 0)
+            })
+        }
+    }
+
+    private fun showOverflowMenu() {
+        val prefs = getSharedPreferences("app_settings", Context.MODE_PRIVATE)
+        val otpAutoDelete = prefs.getBoolean("auto_delete_otp_24h", true)
+        val options = arrayOf(
+            "Cloud Backup & Restore (Google Drive)",
+            "Set as Default SMS App",
+            "Sync Device Inbox Now",
+            "Auto-Delete OTPs after 24h: ${if (otpAutoDelete) "ON" else "OFF"}"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("SMS Organizer")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> openCloudBackupDialog()
+                    1 -> promptDefaultSmsApp()
+                    2 -> syncAndRefresh()
+                    3 -> {
+                        val next = !otpAutoDelete
+                        prefs.edit().putBoolean("auto_delete_otp_24h", next).apply()
+                        if (next) db.purgeExpiredOtps(24L)
+                        refreshScreen()
+                        Toast.makeText(this, "24h OTP auto-delete: ${if (next) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }.show()
+    }
+
+    private fun openCloudBackupDialog() {
+        val lastSync = CloudBackupManager.getLastSyncTime(this)
+        val syncLabel = if (lastSync == 0L) "Not linked yet"
+        else "Last synced: ${SimpleDateFormat("dd MMM, hh:mm a", Locale.getDefault()).format(Date(lastSync))}"
+
+        AlertDialog.Builder(this)
+            .setTitle("Encrypted Cloud Backup")
+            .setMessage("Backs up chats, Finance Passbook, and Reminders directly to your Google Drive using AES-256 encryption.\n\nStatus: $syncLabel")
+            .setPositiveButton("Link / Back Up to Google Drive") { _, _ ->
+                promptPinAndLaunch(isRestore = false)
+            }
+            .setNeutralButton("Restore from Google Drive") { _, _ ->
+                promptPinAndLaunch(isRestore = true)
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun promptPinAndLaunch(isRestore: Boolean) {
+        val pinInput = EditText(this).apply {
+            hint = "Enter 4–8 digit encryption PIN"
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        }
+        AlertDialog.Builder(this)
+            .setTitle(if (isRestore) "Enter Backup PIN to Restore" else "Set Backup Encryption PIN")
+            .setView(pinInput)
+            .setPositiveButton("Continue") { _, _ ->
+                val pin = pinInput.text.toString().trim()
+                if (isRestore) {
+                    pendingRestorePin = pin
+                    restoreCloudBackupLauncher.launch(arrayOf("application/json"))
+                } else {
+                    pendingBackupPin = pin
+                    createCloudBackupLauncher.launch("sms_organizer_encrypted_backup.json")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun promptDefaultSmsApp() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roleManager = getSystemService(RoleManager::class.java)
+            if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_SMS) && !roleManager.isRoleHeld(RoleManager.ROLE_SMS)) {
+                defaultSmsRoleLauncher.launch(roleManager.createRequestRoleIntent(RoleManager.ROLE_SMS))
+                return
+            }
+        }
+        val intent = Intent(Telephony.Sms.Intents.ACTION_CHANGE_DEFAULT).apply {
+            putExtra(Telephony.Sms.Intents.EXTRA_PACKAGE_NAME, packageName)
+        }
+        defaultSmsRoleLauncher.launch(intent)
+    }
+
+    private fun openComposeSmsDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val toInput = EditText(this).apply { hint = "Phone number" }
+        val msgInput = EditText(this).apply { hint = "Message" }
+        box.addView(toInput)
+        box.addView(msgInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("New Message")
+            .setView(box)
+            .setPositiveButton("Send") { _, _ ->
+                val to = toInput.text.toString().trim()
+                val body = msgInput.text.toString().trim()
+                if (to.isNotEmpty() && body.isNotEmpty()) {
+                    sendSms(to, body)
+                    refreshScreen()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openAddReminderDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 24, 48, 8)
+        }
+        val titleInput = EditText(this).apply { hint = "Reminder title (e.g. Pay Electricity Bill)" }
+        val dateInput = EditText(this).apply { hint = "Date / Time (e.g. 15 Dec, 6:00 PM)" }
+        box.addView(titleInput)
+        box.addView(dateInput)
+
+        AlertDialog.Builder(this)
+            .setTitle("Add Reminder")
+            .setView(box)
+            .setPositiveButton("Save") { _, _ ->
+                val t = titleInput.text.toString().trim()
+                val d = dateInput.text.toString().trim().ifEmpty { "Upcoming" }
+                if (t.isNotEmpty()) {
+                    db.addManualReminder(t, "Manual Reminder", d)
+                    remPillIndex = 0
+                    refreshScreen()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun openMoveSenderDialog(sender: String, displayName: String) {
+        val labels = arrayOf("Personal (Always)", "Transactions (Always)", "Promotions (Always)", "Spam (Always)")
+        AlertDialog.Builder(this)
+            .setTitle("Move $displayName to")
+            .setItems(labels) { _, which ->
+                db.setSenderRuleAndMove(sender, SmsCategory.values()[which])
+                refreshScreen()
+            }.show()
+    }
+
+    private fun sendSms(destination: String, message: String) {
+        try {
+            val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) getSystemService(SmsManager::class.java)
+            else @Suppress("DEPRECATION") SmsManager.getDefault()
+            mgr.sendTextMessage(destination, null, message, null, null)
+
+            val now = System.currentTimeMillis()
+            db.ingestSms(destination, message, now, isRead = true, isOutgoing = true)
+            CloudBackupManager.syncToSavedCloudUri(this, db)
+            Toast.makeText(this, "Sent", Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            Toast.makeText(this, "Failed: ${e.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun requestAppPermissions() {
+        val perms = mutableListOf(
+            Manifest.permission.READ_SMS,
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS,
+            Manifest.permission.READ_CONTACTS
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) perms.add(Manifest.permission.POST_NOTIFICATIONS)
+        val missing = perms.filter { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }
+        if (missing.isEmpty()) syncAndRefresh() else permissionLauncher.launch(missing.toTypedArray())
+    }
+
+    private fun syncAndRefresh() {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_SMS) == PackageManager.PERMISSION_GRANTED) {
+            db.syncFromDeviceInbox(this)
+        }
+        refreshScreen()
+    }
+}
+
+class NavIconView(context: Context, private val tabType: Int) : View(context) {
+    var isActive: Boolean = false
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val activeColor = Color.parseColor("#7E91D8")
+        val inactiveColor = Color.parseColor("#9BA0AE")
+
+        when (tabType) {
+            0 -> {
+                paint.style = if (isActive) Paint.Style.FILL else Paint.Style.STROKE
+                paint.strokeWidth = 4f
+                paint.color = if (isActive) activeColor else inactiveColor
+                canvas.drawCircle(cx, cy, 20f, paint)
+                paint.color = if (isActive) Color.parseColor("#141519") else inactiveColor
+                paint.strokeWidth = 3.5f
+                canvas.drawLine(cx - 8f, cy - 4f, cx + 8f, cy - 4f, paint)
+                canvas.drawLine(cx - 8f, cy + 4f, cx + 4f, cy + 4f, paint)
+            }
+            1 -> {
+                paint.style = if (isActive) Paint.Style.FILL else Paint.Style.STROKE
+                paint.strokeWidth = 4f
+                paint.color = if (isActive) activeColor else inactiveColor
+                val path = Path().apply {
+                    moveTo(cx - 16f, cy + 12f)
+                    lineTo(cx + 16f, cy + 12f)
+                    lineTo(cx + 12f, cy - 4f)
+                    arcTo(RectF(cx - 12f, cy - 18f, cx + 12f, cy + 6f), 0f, -180f, false)
+                    close()
+                }
+                canvas.drawPath(path, paint)
+                canvas.drawCircle(cx, cy + 17f, 4f, paint)
+            }
+            2 -> {
+                paint.style = if (isActive) Paint.Style.FILL else Paint.Style.STROKE
+                paint.strokeWidth = 4f
+                paint.color = if (isActive) activeColor else inactiveColor
+                canvas.drawRoundRect(RectF(cx - 20f, cy - 14f, cx + 20f, cy + 14f), 6f, 6f, paint)
+                paint.color = if (isActive) Color.parseColor("#141519") else inactiveColor
+                canvas.drawLine(cx - 20f, cy - 4f, cx + 20f, cy - 4f, paint)
+            }
+        }
+    }
+}
+
+class CactusArtView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 3f
+        paint.color = Color.parseColor("#1F222B")
+        canvas.drawCircle(cx, cy, 130f, paint)
+        canvas.drawCircle(cx, cy, 98f, paint)
+
+        paint.style = Paint.Style.FILL
+        paint.shader = LinearGradient(
+            cx, cy - 120f, cx, cy + 110f,
+            Color.parseColor("#7E91D8"), Color.parseColor("#AEE2FF"), Shader.TileMode.CLAMP
+        )
+        canvas.drawRoundRect(RectF(cx - 26f, cy - 115f, cx + 26f, cy + 110f), 26f, 26f, paint)
+        canvas.drawRoundRect(RectF(cx - 72f, cy - 55f, cx - 26f, cy - 22f), 16f, 16f, paint)
+        canvas.drawRoundRect(RectF(cx - 72f, cy - 85f, cx - 44f, cy - 22f), 14f, 14f, paint)
+        canvas.drawRoundRect(RectF(cx + 26f, cy - 75f, cx + 72f, cy - 42f), 16f, 16f, paint)
+        canvas.drawRoundRect(RectF(cx + 44f, cy - 105f, cx + 72f, cy - 42f), 14f, 14f, paint)
+        paint.shader = null
+
+        paint.color = Color.parseColor("#D98FB8")
+        canvas.drawCircle(cx + 56f, cy + 72f, 34f, paint)
+    }
+}
