@@ -363,13 +363,13 @@ class LocalSmsDb(private val context: Context) :
         db.insertWithOnConflict("messages", null, cv, SQLiteDatabase.CONFLICT_IGNORE)
 
         if (!blockedSet.contains(norm)) {
-            if (analysis.amount != null && analysis.txnType != null) {
+            analysis.txn?.let { txn ->
                 val tCv = ContentValues().apply {
-                    put("merchant", analysis.merchant ?: displayName)
-                    put("account_last4", analysis.accountLast4 ?: "XXXX")
-                    put("amount", analysis.amount)
-                    put("txn_type", analysis.txnType)
-                    if (analysis.balance != null) put("balance", analysis.balance)
+                    put("merchant", txn.merchant)
+                    put("account_last4", txn.accountLast4)
+                    put("amount", txn.amount)
+                    put("txn_type", txn.txnType)
+                    if (txn.balance != null) put("balance", txn.balance)
                     put("timestamp", timestamp)
                 }
                 db.insertWithOnConflict("transactions", null, tCv, SQLiteDatabase.CONFLICT_IGNORE)
